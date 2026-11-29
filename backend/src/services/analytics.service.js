@@ -78,10 +78,9 @@ export async function runAnalyticsQuery(userId, organizationId, datasetId, query
 
     logger.info({ datasetId, sql: sql.substring(0, 200) }, "Executing analytics query");
 
-    const [dataResult, countResult] = await Promise.all([
-      executeReadOnly(client, sql, params),
-      executeReadOnly(client, countSql, countParams),
-    ]);
+    // Execute sequentially on the single transaction client (pg clients don't multiplex concurrent queries)
+    const dataResult = await executeReadOnly(client, sql, params);
+    const countResult = await executeReadOnly(client, countSql, countParams);
 
     const total = parseInt(countResult.rows[0]?.total ?? 0, 10);
 

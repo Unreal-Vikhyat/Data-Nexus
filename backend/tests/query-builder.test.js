@@ -182,6 +182,147 @@ describe("buildAnalyticsQuery", () => {
     expect(result.params[0]).toBe("%widget%");
   });
 
+  test("builds query with BETWEEN filter", () => {
+    const query = {
+      select: [{ column: "product" }, { column: "price" }],
+      filters: [{ column: "price", operator: "between", value: [10, 50] }],
+      groupBy: [],
+      orderBy: [],
+      limit: 100,
+      offset: 0,
+    };
+
+    const result = buildAnalyticsQuery(tableName, query, mockColumns);
+    expect(result.sql).toContain('"price" BETWEEN $1 AND $2');
+    expect(result.params).toEqual([10, 50, 100, 0]);
+    expect(result.countParams).toEqual([10, 50]);
+  });
+
+  test("rejects invalid BETWEEN filter value", () => {
+    const query = {
+      select: [{ column: "product" }],
+      filters: [{ column: "price", operator: "between", value: [10] }],
+      groupBy: [],
+      orderBy: [],
+      limit: 100,
+      offset: 0,
+    };
+
+    expect(() => buildAnalyticsQuery(tableName, query, mockColumns))
+      .toThrow('Operator "between" requires an array of exactly two');
+  });
+
+  test("builds query with NOT IN filter and rejects empty IN array", () => {
+    const query = {
+      select: [{ column: "product" }],
+      filters: [{ column: "region", operator: "not_in", value: ["North", "South"] }],
+      groupBy: [],
+      orderBy: [],
+      limit: 100,
+      offset: 0,
+    };
+
+    const result = buildAnalyticsQuery(tableName, query, mockColumns);
+    expect(result.sql).toContain('"region" NOT IN ($1, $2)');
+    expect(result.params.slice(0, 2)).toEqual(["North", "South"]);
+
+    const emptyInQuery = {
+      select: [{ column: "product" }],
+      filters: [{ column: "region", operator: "in", value: [] }],
+      groupBy: [],
+      orderBy: [],
+      limit: 100,
+      offset: 0,
+    };
+    expect(() => buildAnalyticsQuery(tableName, emptyInQuery, mockColumns))
+      .toThrow('Operator "in" requires a non-empty array');
+  });
+
+  test("supports COUNT_DISTINCT on any column including non-aggregatable columns", () => {
+    const query = {
+      select: [
+        { column: "region" },
+        { column: "product", aggregation: "COUNT_DISTINCT", alias: "unique_products" },
+      ],
+      filters: [],
+      groupBy: ["region"],
+      orderBy: [{ column: "unique_products", direction: "DESC" }],
+      limit: 25,
+      offset: 0,
+    };
+
+    const result = buildAnalyticsQuery(tableName, query, mockColumns);
+    expect(result.sql).toContain('COUNT(DISTINCT "product") AS "unique_products"');
+    expect(result.sql).toContain('GROUP BY "region"');
+    expect(result.sql).toContain('ORDER BY "unique_products" DESC');
+  });
+
+  test("builds query with HAVING clause and keeps countSql/countParams aligned", () => {
+    const query = {
+      select: [
+        { column: "region" },
+        { column: "quantity", aggregation: "SUM", alias: "total_qty" },
+      ],
+      filters: [{ column: "is_active", operator: "eq", value: true }],
+      groupBy: ["region"],
+      having: [
+        { column: "quantity", aggregation: "SUM", operator: "gt", value: 100 },
+        { column: "product", aggregation: "COUNT_DISTINCT", operator: "between", value: [2, 10] },
+      ],
+      orderBy: [{ column: "total_qty", direction: "DESC" }],
+      limit: 20,
+      offset: 0,
+    };
+
+    const result = buildAnalyticsQuery(tableName, query, mockColumns);
+    expect(result.sql).toContain('WHERE "is_active" = $1');
+    expect(result.sql).toContain('GROUP BY "region"');
+    expect(result.sql).toContain('HAVING SUM("quantity") > $2 AND COUNT(DISTINCT "product") BETWEEN $3 AND $4');
+    expect(result.sql).toContain("LIMIT $5\nOFFSET $6");
+    expect(result.params).toEqual([true, 100, 2, 10, 20, 0]);
+    expect(result.countSql).toContain('HAVING SUM("quantity") > $2 AND COUNT(DISTINCT "product") BETWEEN $3 AND $4');
+    expect(result.countParams).toEqual([true, 100, 2, 10]);
+  });
+
+  test("rejects HAVING on non-aggregatable columns or invalid groupBy combination", () => {
+    expect(() => buildAnalyticsQuery(tableName, {
+      select: [{ column: "region" }, { column: "quantity", aggregation: "SUM" }],
+      filters: [],
+      groupBy: ["region"],
+      having: [{ column: "region", aggregation: "SUM", operator: "gt", value: 5 }],
+      orderBy: [],
+      limit: 10,
+      offset: 0,
+    }, mockColumns)).toThrow('Column "region" is not aggregatable');
+
+    expect(() => buildAnalyticsQuery(tableName, {
+      select: [{ column: "region" }, { column: "quantity", aggregation: "SUM" }],
+      filters: [],
+      groupBy: [],
+      having: [{ column: "quantity", aggregation: "SUM", operator: "gt", value: 5 }],
+      orderBy: [],
+      limit: 10,
+      offset: 0,
+    }, mockColumns)).toThrow("HAVING clause requires groupBy columns");
+  });
+
+  test("allows ORDER BY implicit aggregation alias", () => {
+    const query = {
+      select: [
+        { column: "region" },
+        { column: "quantity", aggregation: "SUM" },
+      ],
+      filters: [],
+      groupBy: ["region"],
+      orderBy: [{ column: "sum_quantity", direction: "DESC" }],
+      limit: 10,
+      offset: 0,
+    };
+
+    const result = buildAnalyticsQuery(tableName, query, mockColumns);
+    expect(result.sql).toContain('ORDER BY "sum_quantity" DESC');
+  });
+
   test("rejects non-aggregatable column for SUM", () => {
     const query = {
       select: [{ column: "region", aggregation: "SUM" }],
@@ -278,6 +419,16 @@ describe("buildKpiQuery", () => {
     expect(() => buildKpiQuery(tableName, query, mockColumns))
       .toThrow('Column "region" is not aggregatable');
   });
+
+  test("supports COUNT_DISTINCT in KPI metrics", () => {
+    const query = {
+      metrics: [{ column: "product", aggregation: "COUNT_DISTINCT", alias: "distinct_products" }],
+      filters: [],
+    };
+
+    const result = buildKpiQuery(tableName, query, mockColumns);
+    expect(result.sql).toContain('COUNT(DISTINCT "product") AS "distinct_products"');
+  });
 });
 
 // ─── buildChartQuery ─────────────────────────────
@@ -297,6 +448,23 @@ describe("buildChartQuery", () => {
     expect(result.sql).toContain('"region"');
     expect(result.sql).toContain('SUM("quantity") AS "total"');
     expect(result.sql).toContain('GROUP BY "region"');
+  });
+
+  test("builds chart with COUNT_DISTINCT and implicit alias ordering", () => {
+    const query = {
+      chartType: "bar",
+      categoryColumn: "region",
+      valueColumns: [{ column: "product", aggregation: "COUNT_DISTINCT" }],
+      filters: [{ column: "price", operator: "between", value: [5, 100] }],
+      orderBy: [{ column: "count_distinct_product", direction: "DESC" }],
+      limit: 10,
+    };
+
+    const result = buildChartQuery(tableName, query, mockColumns);
+    expect(result.sql).toContain('COUNT(DISTINCT "product") AS "count_distinct_product"');
+    expect(result.sql).toContain('"price" BETWEEN $1 AND $2');
+    expect(result.sql).toContain('ORDER BY "count_distinct_product" DESC');
+    expect(result.params).toEqual([5, 100, 10]);
   });
 
   test("builds chart with ordering and limit", () => {
@@ -413,5 +581,23 @@ describe("buildQueryFromPlan", () => {
     expect(result.sql).toContain('"region"');
     expect(result.sql).toContain('"quantity"');
     expect(result.params).toContain(100); // default limit capped
+  });
+
+  test("normalizes COUNT(DISTINCT) and builds HAVING from query plan", () => {
+    const plan = {
+      intent: "aggregate",
+      aggregations: [{ column: "product", function: "COUNT(DISTINCT)", alias: "uniq_products" }],
+      groupBy: ["region"],
+      filters: [{ column: "order_date", operator: "between", value: ["2025-01-01", "2025-12-31"] }],
+      having: [{ column: "product", aggregation: "COUNT DISTINCT", operator: "gte", value: 3 }],
+      orderBy: [{ column: "uniq_products", direction: "DESC" }],
+      limit: 25,
+    };
+
+    const result = buildQueryFromPlan(tableName, plan, mockColumns);
+    expect(result.sql).toContain('COUNT(DISTINCT "product") AS "uniq_products"');
+    expect(result.sql).toContain('WHERE "order_date" BETWEEN $1 AND $2');
+    expect(result.sql).toContain('HAVING COUNT(DISTINCT "product") >= $3');
+    expect(result.params).toEqual(["2025-01-01", "2025-12-31", 3, 25, 0]);
   });
 });

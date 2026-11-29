@@ -16,7 +16,12 @@
 
 import { withTenantTransaction } from "../database/transaction.js";
 import { logger } from "../config/logger.js";
-import { buildQueryFromPlan } from "./query-builder.service.js";
+import {
+  ALLOWED_AGGREGATIONS,
+  FILTER_OPS,
+  buildQueryFromPlan,
+  normalizeAggregation,
+} from "./query-builder.service.js";
 import { newId } from "../utils/crypto.js";
 
 function httpError(status, code, message) {
@@ -24,55 +29,66 @@ function httpError(status, code, message) {
 }
 
 // ─── LLM Integration Layer ──────────────────────
-// Uses the configured LLM SDK through the backend service layer.
+// Uses the configured LLM provider through the backend service layer.
 // Defaults to a structured prompt that returns JSON only.
 
 /**
- * Get the LLM client. In production this uses the configured SDK.
- * Falls back to a rule-based parser for development/testing without an LLM.
+ * Get the LLM client configuration from environment variables.
+ * Falls back to the rule-based parser when no API key is configured.
  */
 function getLLMClient() {
-  // Check if LLM is configured through env
   const apiKey = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY;
   if (!apiKey) {
     logger.warn("No LLM API key configured — using rule-based query plan parser");
     return null;
   }
-  return { apiKey, provider: process.env.LLM_PROVIDER || "openai" };
+  return { apiKey, provider: (process.env.LLM_PROVIDER || "openai").toLowerCase() };
 }
 
 /**
  * Build the system prompt for the LLM.
  * Includes dataset schema so the LLM knows what columns exist.
  */
-function buildSystemPrompt(columns) {
-  const columnDescriptions = columns.map((c) =>
-    `  - "${c.column_name}" (${c.data_type})${c.is_aggregatable ? " [aggregatable]" : ""}${c.is_groupable ? " [groupable]" : ""}`,
-  ).join("\n");
+export function buildSystemPrompt(columns) {
+  const columnDescriptions = columns.map((c) => {
+    const flags = [
+      c.is_aggregatable ? "aggregatable" : null,
+      c.is_groupable ? "groupable" : null,
+      c.is_filterable ? "filterable" : null,
+    ].filter(Boolean);
+    const label = c.display_name && c.display_name !== c.column_name
+      ? ` — display name "${c.display_name}"`
+      : "";
+    return `  - "${c.column_name}" (${c.data_type})${label}${flags.length ? ` [${flags.join(", ")}]` : ""}`;
+  }).join("\n");
 
-  return `You are a data analytics assistant. The user will ask questions about a dataset.
+  return `You are a domain-agnostic data analytics assistant. The user will ask questions about an arbitrary dataset.
 Your job is to interpret the question and return a STRICT JSON query plan.
 
 DATASET SCHEMA:
 ${columnDescriptions}
 
 RULES:
-- Return ONLY valid JSON. No markdown, no explanation, no SQL.
+- Return ONLY valid JSON. No markdown fences, no prose outside JSON, no SQL.
 - The JSON must follow this exact structure:
 {
   "intent": "aggregate" | "list" | "filter" | "compare" | "summary",
-  "fields": ["column_name", ...],
-  "aggregations": [{ "column": "col", "function": "SUM|AVG|COUNT|MIN|MAX", "alias": "label" }],
-  "filters": [{ "column": "col", "operator": "eq|neq|gt|gte|lt|lte|in|like|is_null|is_not_null", "value": ... }],
-  "groupBy": ["column_name", ...],
-  "orderBy": [{ "column": "col", "direction": "ASC|DESC" }],
+  "fields": ["column_name"],
+  "aggregations": [{ "column": "col", "function": "COUNT|COUNT_DISTINCT|SUM|AVG|MIN|MAX", "alias": "label" }],
+  "filters": [{ "column": "col", "operator": "eq|neq|gt|gte|lt|lte|in|not_in|like|between|is_null|is_not_null", "value": ... }],
+  "groupBy": ["column_name"],
+  "having": [{ "column": "col", "aggregation": "COUNT|COUNT_DISTINCT|SUM|AVG|MIN|MAX", "operator": "eq|neq|gt|gte|lt|lte|between", "value": ... }],
+  "orderBy": [{ "column": "col_or_alias", "direction": "ASC|DESC" }],
   "limit": 100,
-  "explanation": "Brief explanation of what this query does"
+  "explanation": "Brief natural-language explanation of what this query does"
 }
 - Only use column names that exist in the schema above.
-- Only use aggregation functions: COUNT, SUM, AVG, MIN, MAX.
-- If the question is ambiguous, set "clarification_needed": true and "clarification_message": "your question".
-- Never produce SQL. Only produce the JSON plan.`;
+- Only use aggregation functions: COUNT, COUNT_DISTINCT, SUM, AVG, MIN, MAX.
+- Use SUM, AVG, MIN, MAX only on [aggregatable] columns; COUNT and COUNT_DISTINCT may be used on any column.
+- For "between" filters, "value" must be a 2-element array [min, max].
+- For "in" / "not_in" filters, "value" must be a non-empty array.
+- If the question cannot be answered from the schema or is ambiguous, set "clarification_needed": true and "clarification_message": "your question".
+- Never produce SQL. Only produce the JSON query plan.`;
 }
 
 /**
@@ -87,40 +103,61 @@ async function interpretQuestion(question, columns, conversationHistory) {
   }
 
   const systemPrompt = buildSystemPrompt(columns);
-  const messages = [
-    { role: "system", content: systemPrompt },
-  ];
-
-  // Add conversation history for context (last 6 messages max)
-  if (conversationHistory && conversationHistory.length > 0) {
-    const recent = conversationHistory.slice(-6);
-    for (const msg of recent) {
-      messages.push({ role: msg.role, content: msg.content });
-    }
-  }
-
-  messages.push({ role: "user", content: question });
+  const recentHistory = (conversationHistory || []).slice(-6);
 
   try {
-    let response;
+    let rawContent;
 
     if (llmClient.provider === "gemini") {
-      // Google Gemini API
-      const { GoogleGenerativeAI } = await import("@google/generative-ai");
-      const genAI = new GoogleGenerativeAI(llmClient.apiKey);
-      const model = genAI.getGenerativeModel({ model: "gemini-pro" });
-      const chat = model.startChat({
-        history: messages.slice(0, -1).map((m) => ({
-          role: m.role === "assistant" ? "model" : m.role === "system" ? "user" : m.role,
+      // Google Gemini generateContent REST API
+      const model = process.env.LLM_MODEL || "gemini-2.0-flash";
+      const baseUrl = process.env.LLM_BASE_URL ||
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+      const contents = [
+        ...recentHistory.map((m) => ({
+          role: m.role === "assistant" ? "model" : "user",
           parts: [{ text: m.content }],
         })),
+        { role: "user", parts: [{ text: question }] },
+      ];
+
+      const res = await fetch(baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": llmClient.apiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents,
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 1000,
+            responseMimeType: "application/json",
+          },
+        }),
+        signal: AbortSignal.timeout(15000),
       });
-      const result = await chat.sendMessage(question);
-      response = result.response.text();
+
+      if (!res.ok) {
+        const errBody = await res.text();
+        logger.error({ status: res.status, body: errBody }, "Gemini API error");
+        throw httpError(502, "LLM_ERROR", "Failed to get response from AI service");
+      }
+
+      const data = await res.json();
+      rawContent = data.candidates?.[0]?.content?.parts?.[0]?.text;
     } else {
       // OpenAI-compatible API
       const url = process.env.LLM_BASE_URL || "https://api.openai.com/v1/chat/completions";
       const model = process.env.LLM_MODEL || "gpt-4o-mini";
+
+      const messages = [
+        { role: "system", content: systemPrompt },
+        ...recentHistory.map((m) => ({ role: m.role, content: m.content })),
+        { role: "user", content: question },
+      ];
 
       const res = await fetch(url, {
         method: "POST",
@@ -135,6 +172,7 @@ async function interpretQuestion(question, columns, conversationHistory) {
           max_tokens: 1000,
           response_format: { type: "json_object" },
         }),
+        signal: AbortSignal.timeout(15000),
       });
 
       if (!res.ok) {
@@ -144,19 +182,17 @@ async function interpretQuestion(question, columns, conversationHistory) {
       }
 
       const data = await res.json();
-      response = data.choices?.[0]?.message?.content;
+      rawContent = data.choices?.[0]?.message?.content;
     }
 
-    if (!response) {
+    if (!rawContent) {
       throw httpError(502, "LLM_EMPTY_RESPONSE", "AI service returned an empty response");
     }
 
-    // Parse the JSON response
-    const cleaned = response.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-    const plan = JSON.parse(cleaned);
-    return plan;
+    const cleaned = rawContent.replace(/```json\n?/gi, "").replace(/```\n?/g, "").trim();
+    return JSON.parse(cleaned);
   } catch (error) {
-    if (error.status) throw error; // Re-throw our own errors
+    if (error.status) throw error;
     if (error instanceof SyntaxError) {
       logger.error({ err: error }, "LLM returned invalid JSON");
       throw httpError(502, "LLM_INVALID_RESPONSE", "AI service returned an unparseable response");
@@ -167,78 +203,277 @@ async function interpretQuestion(question, columns, conversationHistory) {
 }
 
 // ─── Rule-based fallback parser ──────────────────
-// Provides basic query planning without an LLM, for development and testing.
+// Domain-agnostic NLP-to-query-plan fallback when no LLM API key is configured.
 
-function fallbackParser(question, columns) {
-  const q = question.toLowerCase();
-  const numericCols = columns.filter((c) => c.is_aggregatable);
-  const groupableCols = columns.filter((c) => c.is_groupable && !c.is_aggregatable);
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
-  // Detect aggregation keywords
-  const aggMap = {
-    total: "SUM", sum: "SUM", average: "AVG", avg: "AVG", mean: "AVG",
-    count: "COUNT", "how many": "COUNT", number: "COUNT",
-    minimum: "MIN", min: "MIN", lowest: "MIN", smallest: "MIN",
-    maximum: "MAX", max: "MAX", highest: "MAX", largest: "MAX", top: "MAX",
-  };
+function getColumnTerms(col) {
+  const terms = new Set([col.column_name.toLowerCase()]);
+  if (col.column_name.includes("_")) {
+    terms.add(col.column_name.replace(/_/g, " ").toLowerCase());
+  }
+  if (col.display_name) {
+    terms.add(col.display_name.toLowerCase());
+  }
+  return [...terms].filter(Boolean).sort((a, b) => b.length - a.length);
+}
 
-  let detectedAgg = null;
-  for (const [keyword, func] of Object.entries(aggMap)) {
-    if (q.includes(keyword)) {
-      detectedAgg = func;
-      break;
+function buildColumnMentionRegex(term) {
+  if (term.length > 2 && term.endsWith("y") && !/[aeiou]y$/i.test(term)) {
+    return new RegExp(`\\b${escapeRegex(term.slice(0, -1))}(?:y|ies)\\b`, "i");
+  }
+  return new RegExp(`\\b${escapeRegex(term)}s?\\b`, "i");
+}
+
+function findColumnMentions(questionLower, columns) {
+  const matches = [];
+  for (const col of columns) {
+    const terms = getColumnTerms(col);
+    let bestIdx = -1;
+    for (const term of terms) {
+      const m = questionLower.match(buildColumnMentionRegex(term));
+      if (m && (bestIdx === -1 || m.index < bestIdx)) {
+        bestIdx = m.index;
+      }
+    }
+    if (bestIdx !== -1) {
+      matches.push({ col, index: bestIdx });
+    }
+  }
+  return matches.sort((a, b) => a.index - b.index).map((m) => m.col);
+}
+
+function parseScalarValue(raw, col) {
+  const cleaned = raw.trim().replace(/^['"]|['"]$/g, "");
+  if (col.data_type === "integer" || col.data_type === "numeric") {
+    const num = Number(cleaned);
+    if (!Number.isNaN(num)) return num;
+  }
+  if (col.data_type === "boolean") {
+    if (cleaned.toLowerCase() === "true") return true;
+    if (cleaned.toLowerCase() === "false") return false;
+  }
+  return cleaned;
+}
+
+function extractFilters(question, columns) {
+  const filters = [];
+  const filterCols = new Set();
+
+  for (const col of columns) {
+    for (const term of getColumnTerms(col)) {
+      const termRe = escapeRegex(term);
+
+      // 1. BETWEEN: "<col> between <num1> and <num2>"
+      const betweenMatch = question.match(
+        new RegExp(`\\b${termRe}\\s+(?:is\\s+)?between\\s+(-?\\d+(?:\\.\\d+)?)\\s+and\\s+(-?\\d+(?:\\.\\d+)?)\\b`, "i"),
+      );
+      if (betweenMatch) {
+        filters.push({
+          column: col.column_name,
+          operator: "between",
+          value: [Number(betweenMatch[1]), Number(betweenMatch[2])],
+        });
+        filterCols.add(col.column_name);
+        break;
+      }
+
+      // 2. IS NOT NULL / IS NULL
+      if (new RegExp(`\\b${termRe}\\s+(?:is\\s+not\\s+(?:null|empty)|not\\s+null)\\b`, "i").test(question)) {
+        filters.push({ column: col.column_name, operator: "is_not_null" });
+        filterCols.add(col.column_name);
+        break;
+      }
+      if (new RegExp(`\\b${termRe}\\s+is\\s+(?:null|empty|missing)\\b`, "i").test(question)) {
+        filters.push({ column: col.column_name, operator: "is_null" });
+        filterCols.add(col.column_name);
+        break;
+      }
+
+      // 3. Numeric/symbolic comparisons: ">=", "<=", "!=", ">", "<", "=" and phrases
+      const cmpPatterns = [
+        { re: `\\b${termRe}\\s*(?:>=|is\\s+at\\s+least|at\\s+least)\\s*(-?\\d+(?:\\.\\d+)?)`, op: "gte" },
+        { re: `\\b${termRe}\\s*(?:<=|is\\s+at\\s+most|at\\s+most)\\s*(-?\\d+(?:\\.\\d+)?)`, op: "lte" },
+        { re: `\\b${termRe}\\s*(?:!=|<>|is\\s+not|not\\s+equal(?:\\s+to)?)\\s*(-?\\d+(?:\\.\\d+)?)`, op: "neq" },
+        { re: `\\b${termRe}\\s*(?:>|is\\s+greater\\s+than|greater\\s+than|above|more\\s+than|over)\\s*(-?\\d+(?:\\.\\d+)?)`, op: "gt" },
+        { re: `\\b${termRe}\\s*(?:<|is\\s+less\\s+than|less\\s+than|below|under)\\s*(-?\\d+(?:\\.\\d+)?)`, op: "lt" },
+        { re: `\\b${termRe}\\s*(?:contains|like)\\s+['"]([^'"]+)['"]`, op: "like" },
+        { re: `\\b${termRe}\\s*(?:=|is|equals)\\s*['"]([^'"]+)['"]`, op: "eq" },
+        { re: `(?:where|when|with|and)\\s+${termRe}\\s*(?:=|is|equals)\\s*(?!(?:null|not|greater|less|above|below|between|at|more|under|over)\\b)([a-z0-9_.-]+)`, op: "eq" },
+        { re: `\\b${termRe}\\s*=\\s*([a-z0-9_.-]+)`, op: "eq" },
+      ];
+
+      let matched = false;
+      for (const { re, op } of cmpPatterns) {
+        const m = question.match(new RegExp(re, "i"));
+        if (m) {
+          filters.push({
+            column: col.column_name,
+            operator: op,
+            value: op === "like" ? m[1] : parseScalarValue(m[1], col),
+          });
+          filterCols.add(col.column_name);
+          matched = true;
+          break;
+        }
+      }
+      if (matched) break;
     }
   }
 
-  // Detect mentioned columns
-  const mentionedCols = columns.filter((c) =>
-    q.includes(c.column_name.toLowerCase()) ||
-    (c.display_name && q.includes(c.display_name.toLowerCase())),
-  );
+  return { filters, filterCols };
+}
 
-  // Detect grouping keywords
-  const hasGrouping = /\b(by|per|each|group|for each|breakdown)\b/.test(q);
+function detectAggregation(questionLower) {
+  const aggPatterns = [
+    { re: /\b(?:count\s+distinct|distinct\s+count|unique\s+(?:count|number)|how\s+many\s+(?:unique|distinct))\b/, func: "COUNT_DISTINCT" },
+    { re: /\b(?:unique|distinct)\b/, func: "COUNT_DISTINCT" },
+    { re: /\b(?:average|avg|mean)\b/, func: "AVG" },
+    { re: /\b(?:total|sum|combined)\b/, func: "SUM" },
+    { re: /\b(?:how\s+many|count|number\s+of)\b/, func: "COUNT" },
+    { re: /\b(?:minimum|min|lowest|smallest|least)\b/, func: "MIN" },
+    { re: /\b(?:maximum|max|highest|largest|greatest|most)\b/, func: "MAX" },
+  ];
+
+  for (const { re, func } of aggPatterns) {
+    if (re.test(questionLower)) return func;
+  }
+  return null;
+}
+
+/**
+ * Domain-agnostic rule-based NLP query plan parser.
+ * Used when no external LLM API key is configured.
+ */
+export function fallbackParser(question, columns) {
+  const q = question.toLowerCase();
+  const numericCols = columns.filter((c) => c.is_aggregatable);
+  const groupableCols = columns.filter((c) => c.is_groupable && !c.is_aggregatable);
+  const dateCols = columns.filter((c) => c.data_type === "date" || c.data_type === "timestamp");
+
+  // Detect ranking patterns ("top 5 ...", "bottom 10 ...") before plain MAX/MIN keywords
+  const topMatch = q.match(/\b(?:top|best|highest|largest)\s+(\d+)\b/);
+  const bottomMatch = q.match(/\b(?:bottom|worst|lowest|smallest)\s+(\d+)\b/);
+  const rankLimit = topMatch
+    ? Math.min(parseInt(topMatch[1], 10), 1000)
+    : bottomMatch
+      ? Math.min(parseInt(bottomMatch[1], 10), 1000)
+      : null;
+  const rankDirection = topMatch ? "DESC" : bottomMatch ? "ASC" : null;
+
+  // Strip ranking prefix when checking explicit MIN/MAX keywords so "top 5 X by Y" defaults cleanly to SUM/ranking
+  const qForAgg = rankLimit
+    ? q.replace(/\b(?:top|best|highest|largest|bottom|worst|lowest|smallest)\s+\d+\b/, "").trim()
+    : q;
+
+  const detectedAgg = detectAggregation(qForAgg);
+  const { filters, filterCols } = extractFilters(question, columns);
+
+  const mentionedCols = findColumnMentions(q, columns);
+  // Prefer columns not solely referenced as filter targets when inferring fields/grouping
+  const nonFilterMentions = mentionedCols.filter((c) => !filterCols.has(c.column_name));
+  const candidateCols = nonFilterMentions.length > 0 ? nonFilterMentions : mentionedCols;
+
+  const hasGrouping = /\b(by|per|each|group(?:ed)?\s+by|for\s+each|breakdown|across)\b/.test(q);
+  const hasCompare = /\b(?:compare|comparison|versus|vs)(?:\b|\.)/.test(q);
+  const hasTrend = /\b(trend|over\s+time|timeline|over\s+date)\b/.test(q);
 
   const plan = {
     intent: "list",
     fields: [],
     aggregations: [],
-    filters: [],
+    filters,
     groupBy: [],
     orderBy: [],
-    limit: 100,
+    limit: rankLimit || 100,
     explanation: "",
   };
 
-  if (detectedAgg) {
-    plan.intent = "aggregate";
-    const aggCol = mentionedCols.find((c) => c.is_aggregatable) || numericCols[0];
+  // Grouping or aggregation trigger
+  const effectiveAgg = detectedAgg || (hasCompare || hasTrend || (rankLimit && hasGrouping) ? "SUM" : null);
+
+  if (effectiveAgg) {
+    plan.intent = hasCompare ? "compare" : "aggregate";
+
+    const aggCol = (effectiveAgg === "COUNT" || effectiveAgg === "COUNT_DISTINCT")
+      ? (candidateCols[0] || numericCols[0] || columns[0])
+      : (candidateCols.find((c) => c.is_aggregatable) || numericCols[0]);
 
     if (aggCol) {
+      const alias = `${effectiveAgg.toLowerCase()}_${aggCol.column_name}`;
       plan.aggregations.push({
         column: aggCol.column_name,
-        function: detectedAgg,
-        alias: `${detectedAgg.toLowerCase()}_${aggCol.column_name}`,
+        function: effectiveAgg,
+        alias,
       });
-    }
 
-    if (hasGrouping) {
-      const groupCol = mentionedCols.find((c) => c.is_groupable && !c.is_aggregatable) || groupableCols[0];
-      if (groupCol) {
-        plan.groupBy.push(groupCol.column_name);
+      if (hasGrouping || hasCompare || hasTrend) {
+        let groupCol = null;
+        if (hasTrend) {
+          groupCol = candidateCols.find((c) => c.data_type === "date" || c.data_type === "timestamp") || dateCols[0];
+        }
+        if (!groupCol) {
+          // If a "by <col>" or "across <col>" clause explicitly names a column, prefer that column
+          const bySegmentMatch = q.match(/\b(?:by|per|across|for\s+each)\s+(.+?)(?:\bwhere\b|$)/);
+          if (bySegmentMatch) {
+            const afterByCols = findColumnMentions(bySegmentMatch[1], columns)
+              .filter((c) => c.column_name !== aggCol.column_name);
+            groupCol = afterByCols[0] || null;
+          }
+        }
+        if (!groupCol) {
+          groupCol = candidateCols.find((c) => c.column_name !== aggCol.column_name && c.is_groupable)
+            || groupableCols[0]
+            || columns.find((c) => c.column_name !== aggCol.column_name && c.is_groupable);
+        }
+
+        if (groupCol) {
+          plan.groupBy.push(groupCol.column_name);
+          if (hasTrend) {
+            plan.orderBy.push({ column: groupCol.column_name, direction: "ASC" });
+          } else if (rankDirection) {
+            plan.orderBy.push({ column: alias, direction: rankDirection });
+          }
+        }
+      } else if (rankDirection) {
+        plan.orderBy.push({ column: alias, direction: rankDirection });
       }
-    }
 
-    plan.explanation = `${detectedAgg} of ${aggCol?.column_name || "values"}${plan.groupBy.length ? ` grouped by ${plan.groupBy.join(", ")}` : ""}`;
-  } else if (mentionedCols.length > 0) {
+      plan.explanation = `${effectiveAgg} of ${aggCol.column_name}${plan.groupBy.length ? ` grouped by ${plan.groupBy.join(", ")}` : ""}`;
+    } else if (filters.length > 0) {
+      plan.intent = "filter";
+      plan.fields = columns.slice(0, 5).map((c) => c.column_name);
+      plan.explanation = `Filtered rows matching ${filters.length} condition(s)`;
+    }
+  } else if (filters.length > 0) {
+    plan.intent = "filter";
+    plan.fields = nonFilterMentions.length > 0
+      ? nonFilterMentions.map((c) => c.column_name)
+      : columns.slice(0, 5).map((c) => c.column_name);
+    if (rankDirection && candidateCols.find((c) => c.is_aggregatable)) {
+      const sortCol = candidateCols.find((c) => c.is_aggregatable);
+      plan.orderBy.push({ column: sortCol.column_name, direction: rankDirection });
+    }
+    plan.explanation = `Filtering dataset on ${filters.map((f) => f.column).join(", ")}`;
+  } else if (candidateCols.length > 0) {
     plan.intent = "list";
-    plan.fields = mentionedCols.map((c) => c.column_name);
+    plan.fields = candidateCols.map((c) => c.column_name);
+    if (rankDirection) {
+      const sortCol = candidateCols.find((c) => c.is_aggregatable) || candidateCols[0];
+      plan.orderBy.push({ column: sortCol.column_name, direction: rankDirection });
+    }
     plan.explanation = `Listing ${plan.fields.join(", ")}`;
   } else {
     plan.intent = "summary";
     plan.fields = columns.slice(0, 5).map((c) => c.column_name);
+    if (rankDirection && numericCols[0]) {
+      plan.orderBy.push({ column: numericCols[0].column_name, direction: rankDirection });
+    } else {
+      plan.limit = Math.min(plan.limit, 20);
+    }
     plan.explanation = "Showing a sample of the dataset";
-    plan.limit = 20;
   }
 
   return plan;
@@ -246,32 +481,70 @@ function fallbackParser(question, columns) {
 
 // ─── Query plan validation ──────────────────────
 
+function validatePlanFilterClause(clause, columnMap, contextName, errors) {
+  if (!clause || typeof clause !== "object") {
+    errors.push(`Invalid clause in ${contextName}`);
+    return;
+  }
+  if (!columnMap.has(clause.column)) {
+    errors.push(`Unknown column in ${contextName}: "${clause.column}"`);
+  }
+  if (!FILTER_OPS[clause.operator]) {
+    errors.push(`Invalid operator in ${contextName}: "${clause.operator}"`);
+    return;
+  }
+  if (clause.operator === "between") {
+    if (!Array.isArray(clause.value) || clause.value.length !== 2) {
+      errors.push(`Operator "between" in ${contextName} requires a 2-element [min, max] array`);
+    }
+  } else if (clause.operator === "in" || clause.operator === "not_in") {
+    if (!Array.isArray(clause.value) || clause.value.length === 0) {
+      errors.push(`Operator "${clause.operator}" in ${contextName} requires a non-empty array`);
+    }
+  } else if (clause.operator !== "is_null" && clause.operator !== "is_not_null") {
+    if (clause.value === undefined || clause.value === null) {
+      errors.push(`Operator "${clause.operator}" in ${contextName} requires a value`);
+    }
+  }
+}
+
 /**
  * Validate a query plan against the real dataset schema.
- * Ensures no column injection, no disallowed operations.
+ * Ensures no column injection, invalid aggregations, or disallowed operations.
  */
-function validateQueryPlan(plan, columns) {
-  const columnNames = new Set(columns.map((c) => c.column_name));
+export function validateQueryPlan(plan, columns) {
+  if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
+    throw httpError(400, "INVALID_QUERY_PLAN", "Query plan must be a JSON object");
+  }
+
+  const columnMap = new Map(columns.map((c) => [c.column_name, c]));
   const errors = [];
 
   // Validate fields
   if (plan.fields) {
     for (const f of plan.fields) {
-      if (!columnNames.has(f)) {
+      if (!columnMap.has(f)) {
         errors.push(`Unknown column in fields: "${f}"`);
       }
     }
   }
 
   // Validate aggregations
+  const validAggAliases = new Set();
   if (plan.aggregations) {
-    const allowedFuncs = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX"]);
     for (const agg of plan.aggregations) {
-      if (!columnNames.has(agg.column)) {
+      const col = columnMap.get(agg.column);
+      const fn = normalizeAggregation(agg.function);
+      if (!col) {
         errors.push(`Unknown column in aggregation: "${agg.column}"`);
-      }
-      if (!allowedFuncs.has(agg.function?.toUpperCase())) {
+      } else if (!ALLOWED_AGGREGATIONS.has(fn)) {
         errors.push(`Invalid aggregation function: "${agg.function}"`);
+      } else {
+        if (fn !== "COUNT" && fn !== "COUNT_DISTINCT" && !col.is_aggregatable) {
+          errors.push(`Column "${agg.column}" is not aggregatable for ${fn}`);
+        }
+        if (agg.alias) validAggAliases.add(agg.alias);
+        validAggAliases.add(`${fn.toLowerCase()}_${agg.column}`);
       }
     }
   }
@@ -279,35 +552,56 @@ function validateQueryPlan(plan, columns) {
   // Validate filters
   if (plan.filters) {
     for (const f of plan.filters) {
-      if (!columnNames.has(f.column)) {
-        errors.push(`Unknown column in filter: "${f.column}"`);
-      }
+      validatePlanFilterClause(f, columnMap, "filter", errors);
     }
   }
 
   // Validate groupBy
   if (plan.groupBy) {
     for (const g of plan.groupBy) {
-      if (!columnNames.has(g)) {
+      if (!columnMap.has(g)) {
         errors.push(`Unknown column in groupBy: "${g}"`);
       }
+    }
+  }
+
+  // Validate having
+  if (plan.having && plan.having.length > 0) {
+    for (const h of plan.having) {
+      const col = columnMap.get(h.column);
+      const fn = normalizeAggregation(h.aggregation || h.function);
+      if (col && !ALLOWED_AGGREGATIONS.has(fn)) {
+        errors.push(`Invalid aggregation function in having: "${h.aggregation || h.function}"`);
+      } else if (col && fn !== "COUNT" && fn !== "COUNT_DISTINCT" && !col.is_aggregatable) {
+        errors.push(`Column "${h.column}" is not aggregatable in having for ${fn}`);
+      }
+      validatePlanFilterClause(h, columnMap, "having", errors);
     }
   }
 
   // Validate orderBy
   if (plan.orderBy) {
     for (const o of plan.orderBy) {
-      // Allow ordering by aliases
-      const isAlias = plan.aggregations?.some((a) => a.alias === o.column);
-      if (!isAlias && !columnNames.has(o.column)) {
+      if (!validAggAliases.has(o.column) && !columnMap.has(o.column)) {
         errors.push(`Unknown column in orderBy: "${o.column}"`);
       }
     }
   }
 
-  // Enforce limit
-  if (plan.limit && plan.limit > 10000) {
-    plan.limit = 10000;
+  // Enforce safe bounds on limit and offset
+  if (plan.limit !== undefined) {
+    const numLimit = Number(plan.limit);
+    if (!Number.isFinite(numLimit) || numLimit < 1) {
+      plan.limit = 100;
+    } else if (numLimit > 10000) {
+      plan.limit = 10000;
+    } else {
+      plan.limit = Math.floor(numLimit);
+    }
+  }
+  if (plan.offset !== undefined) {
+    const numOffset = Number(plan.offset);
+    plan.offset = Number.isFinite(numOffset) && numOffset >= 0 ? Math.floor(numOffset) : 0;
   }
 
   if (errors.length > 0) {
@@ -359,7 +653,6 @@ export async function askQuestion(userId, organizationId, datasetId, question, s
         [activeSessionId, organizationId, datasetId, userId, question.substring(0, 100)],
       );
     } else {
-      // Verify session exists and belongs to user
       const sessResult = await client.query(
         `SELECT id FROM assistant_sessions WHERE id = $1 AND user_id = $2`,
         [activeSessionId, userId],
@@ -389,7 +682,6 @@ export async function askQuestion(userId, organizationId, datasetId, question, s
     try {
       plan = await interpretQuestion(question, columns, conversationHistory);
     } catch (error) {
-      // Save error as assistant message
       const errMsgId = newId();
       const errContent = error.status === 502
         ? "I'm having trouble connecting to the AI service. Please try again later."
@@ -471,4 +763,3 @@ export async function askQuestion(userId, organizationId, datasetId, question, s
     };
   });
 }
-

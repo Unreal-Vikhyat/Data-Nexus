@@ -109,6 +109,63 @@ describe("analyticsQuerySchema", () => {
       filters: [{ column: "region", operator: "in", value: "North" }],
     });
     expect(result3.success).toBe(false);
+
+    // in rejects empty array
+    const result4 = analyticsQuerySchema.safeParse({
+      select: [{ column: "region" }],
+      filters: [{ column: "region", operator: "in", value: [] }],
+    });
+    expect(result4.success).toBe(false);
+
+    // between requires 2-element array
+    const result5 = analyticsQuerySchema.safeParse({
+      select: [{ column: "price" }],
+      filters: [{ column: "price", operator: "between", value: [10, 100] }],
+    });
+    expect(result5.success).toBe(true);
+
+    const result6 = analyticsQuerySchema.safeParse({
+      select: [{ column: "price" }],
+      filters: [{ column: "price", operator: "between", value: [10] }],
+    });
+    expect(result6.success).toBe(false);
+
+    const result7 = analyticsQuerySchema.safeParse({
+      select: [{ column: "price" }],
+      filters: [{ column: "price", operator: "between", value: [10, 20, 30] }],
+    });
+    expect(result7.success).toBe(false);
+  });
+
+  test("accepts COUNT_DISTINCT and valid HAVING clauses", () => {
+    const valid = analyticsQuerySchema.safeParse({
+      select: [
+        { column: "region" },
+        { column: "product", aggregation: "COUNT_DISTINCT", alias: "uniq_products" },
+      ],
+      groupBy: ["region"],
+      having: [
+        { column: "product", aggregation: "COUNT_DISTINCT", operator: "gte", value: 2 },
+      ],
+    });
+    expect(valid.success).toBe(true);
+
+    // HAVING without groupBy when non-aggregated columns exist is rejected
+    const invalid = analyticsQuerySchema.safeParse({
+      select: [
+        { column: "region" },
+        { column: "quantity", aggregation: "SUM" },
+      ],
+      having: [{ column: "quantity", aggregation: "SUM", operator: "gt", value: 10 }],
+    });
+    expect(invalid.success).toBe(false);
+
+    // HAVING without groupBy is valid when select contains only aggregations
+    const pureAgg = analyticsQuerySchema.safeParse({
+      select: [{ column: "quantity", aggregation: "SUM" }],
+      having: [{ column: "quantity", aggregation: "SUM", operator: "gt", value: 10 }],
+    });
+    expect(pureAgg.success).toBe(true);
   });
 });
 
@@ -118,6 +175,7 @@ describe("kpiQuerySchema", () => {
       metrics: [
         { column: "quantity", aggregation: "SUM" },
         { column: "price", aggregation: "AVG", alias: "avg_price" },
+        { column: "product", aggregation: "COUNT_DISTINCT" },
       ],
     });
     expect(result.success).toBe(true);
