@@ -219,15 +219,21 @@ describe("interpretQuestion (LLM integration & key detection)", () => {
   const originalEnv = { ...process.env };
   const originalFetch = global.fetch;
 
+  beforeEach(() => {
+    delete process.env.LLM_PROVIDER;
+    delete process.env.LLM_API_KEY;
+    delete process.env.LLM_BASE_URL;
+    delete process.env.LLM_MODEL;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+  });
+
   afterEach(() => {
     process.env = { ...originalEnv };
     global.fetch = originalFetch;
   });
 
   test("auto-detects Gemini provider for AQ. keys and calls Gemini 2.5 Flash endpoint", async () => {
-    delete process.env.LLM_PROVIDER;
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.GEMINI_API_KEY;
     process.env.LLM_API_KEY = "AQ.test-key-value";
     process.env.LLM_MODEL = "gpt-4o-mini"; // ensures stale default falls back to gemini-2.5-flash
 
@@ -268,5 +274,35 @@ describe("interpretQuestion (LLM integration & key detection)", () => {
     expect(parsedBody.contents).toEqual([
       { role: "user", parts: [{ text: "What is average temperature_c by zone?" }] },
     ]);
+  });
+
+  test("supports local OpenAI-compatible Ollama endpoint without a real API key", async () => {
+    process.env.LLM_PROVIDER = "openai";
+    process.env.LLM_BASE_URL = "http://localhost:11434/v1/chat/completions";
+    process.env.LLM_MODEL = "qwen2.5:3b";
+
+    const mockPlan = {
+      intent: "aggregate",
+      aggregations: [{ column: "humidity_pct", function: "AVG", alias: "avg_humidity" }],
+      groupBy: ["zone"],
+      filters: [],
+      orderBy: [],
+      limit: 50,
+      explanation: "Average humidity by zone",
+    };
+
+    const fetchMock = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify(mockPlan) } }],
+      }),
+    });
+    global.fetch = fetchMock;
+
+    const plan = await interpretQuestion("Average humidity_pct by zone?", telemetryColumns, []);
+    expect(plan).toEqual(mockPlan);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("http://localhost:11434/v1/chat/completions");
+    expect(JSON.parse(init.body).model).toBe("qwen2.5:3b");
   });
 });
