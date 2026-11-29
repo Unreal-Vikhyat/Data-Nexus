@@ -38,20 +38,12 @@ function httpError(status, code, message) {
  */
 function getLLMClient() {
   const apiKey = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY;
-  const baseUrl = process.env.LLM_BASE_URL;
-  const configuredProvider = process.env.LLM_PROVIDER?.toLowerCase();
-
-  // Allow local OpenAI-compatible endpoints (e.g., Ollama on localhost) without requiring a real API key
   if (!apiKey) {
-    const isLocalBaseUrl = Boolean(baseUrl && /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\b/i.test(baseUrl));
-    if (isLocalBaseUrl || configuredProvider === "ollama") {
-      return { apiKey: "ollama", provider: configuredProvider || "openai" };
-    }
     logger.warn("No LLM API key configured — using rule-based query plan parser");
     return null;
   }
 
-  let provider = configuredProvider;
+  let provider = process.env.LLM_PROVIDER?.toLowerCase();
   if (!provider) {
     if (
       (!process.env.LLM_API_KEY && !process.env.OPENAI_API_KEY && process.env.GEMINI_API_KEY) ||
@@ -195,13 +187,9 @@ export async function interpretQuestion(question, columns, conversationHistory) 
       const data = await res.json();
       rawContent = data.candidates?.[0]?.content?.parts?.[0]?.text;
     } else {
-      // OpenAI-compatible API (also used by local Ollama)
-      const defaultUrl = llmClient.provider === "ollama"
-        ? "http://localhost:11434/v1/chat/completions"
-        : "https://api.openai.com/v1/chat/completions";
-      const url = process.env.LLM_BASE_URL || defaultUrl;
-      const defaultModel = llmClient.provider === "ollama" ? "qwen2.5:3b" : "gpt-4o-mini";
-      const model = process.env.LLM_MODEL || defaultModel;
+      // OpenAI-compatible API
+      const url = process.env.LLM_BASE_URL || "https://api.openai.com/v1/chat/completions";
+      const model = process.env.LLM_MODEL || "gpt-4o-mini";
 
       const messages = [
         { role: "system", content: systemPrompt },
