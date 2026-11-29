@@ -42,7 +42,24 @@ function getLLMClient() {
     logger.warn("No LLM API key configured — using rule-based query plan parser");
     return null;
   }
-  return { apiKey, provider: (process.env.LLM_PROVIDER || "openai").toLowerCase() };
+
+  let provider = process.env.LLM_PROVIDER?.toLowerCase();
+  if (!provider) {
+    if (
+      (!process.env.LLM_API_KEY && !process.env.OPENAI_API_KEY && process.env.GEMINI_API_KEY) ||
+      apiKey.startsWith("AIza") ||
+      apiKey.startsWith("AQ.")
+    ) {
+      provider = "gemini";
+    } else {
+      provider = "openai";
+    }
+  } else if (provider === "openai" && !process.env.OPENAI_API_KEY && (apiKey.startsWith("AIza") || apiKey.startsWith("AQ."))) {
+    // Prevent accidental routing of Google Gemini keys to api.openai.com if default LLM_PROVIDER=openai was left in .env
+    provider = "gemini";
+  }
+
+  return { apiKey, provider };
 }
 
 /**
@@ -92,10 +109,23 @@ RULES:
 }
 
 /**
+ * Prepare deduplicated recent conversation history (up to 6 prior turns).
+ */
+function normalizeConversationHistory(question, conversationHistory) {
+  const history = [...(conversationHistory || [])];
+  // askQuestion inserts the current user prompt before calling interpretQuestion; avoid sending it twice
+  const last = history.at(-1);
+  if (last && last.role === "user" && last.content === question) {
+    history.pop();
+  }
+  return history.slice(-6).filter((m) => m && (m.role === "user" || m.role === "assistant"));
+}
+
+/**
  * Call the LLM to interpret a question into a query plan.
  * If no LLM is configured, falls back to rule-based parsing.
  */
-async function interpretQuestion(question, columns, conversationHistory) {
+export async function interpretQuestion(question, columns, conversationHistory) {
   const llmClient = getLLMClient();
 
   if (!llmClient) {
@@ -103,22 +133,30 @@ async function interpretQuestion(question, columns, conversationHistory) {
   }
 
   const systemPrompt = buildSystemPrompt(columns);
-  const recentHistory = (conversationHistory || []).slice(-6);
+  const recentHistory = normalizeConversationHistory(question, conversationHistory);
 
   try {
     let rawContent;
 
     if (llmClient.provider === "gemini") {
       // Google Gemini generateContent REST API
-      const model = process.env.LLM_MODEL || "gemini-2.0-flash";
+      const configuredModel = process.env.LLM_MODEL;
+      const model = configuredModel && !configuredModel.startsWith("gpt-")
+        ? configuredModel
+        : "gemini-2.5-flash";
       const baseUrl = process.env.LLM_BASE_URL ||
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
+      // Gemini expects leading "user" role and alternating turns
+      const priorContents = recentHistory.map((m) => ({
+        role: m.role === "assistant" ? "model" : "user",
+        parts: [{ text: m.content }],
+      }));
+      while (priorContents.length > 0 && priorContents[0].role === "model") {
+        priorContents.shift();
+      }
       const contents = [
-        ...recentHistory.map((m) => ({
-          role: m.role === "assistant" ? "model" : "user",
-          parts: [{ text: m.content }],
-        })),
+        ...priorContents,
         { role: "user", parts: [{ text: question }] },
       ];
 

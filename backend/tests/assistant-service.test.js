@@ -5,9 +5,11 @@
  * NLP parser, structured query plan validator, and safe SQL plan pipeline.
  */
 
+import { jest } from "@jest/globals";
 import {
   buildSystemPrompt,
   fallbackParser,
+  interpretQuestion,
   validateQueryPlan,
 } from "../src/services/assistant.service.js";
 import { buildQueryFromPlan } from "../src/services/query-builder.service.js";
@@ -210,5 +212,61 @@ describe("validateQueryPlan", () => {
         filters: [{ column: "temperature_c", operator: "between", value: [10] }],
       }, telemetryColumns),
     ).toThrow('Operator "between" in filter requires a 2-element');
+  });
+});
+
+describe("interpretQuestion (LLM integration & key detection)", () => {
+  const originalEnv = { ...process.env };
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+    global.fetch = originalFetch;
+  });
+
+  test("auto-detects Gemini provider for AQ. keys and calls Gemini 2.5 Flash endpoint", async () => {
+    delete process.env.LLM_PROVIDER;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    process.env.LLM_API_KEY = "AQ.test-key-value";
+    process.env.LLM_MODEL = "gpt-4o-mini"; // ensures stale default falls back to gemini-2.5-flash
+
+    const mockPlan = {
+      intent: "aggregate",
+      aggregations: [{ column: "temperature_c", function: "AVG", alias: "avg_temp" }],
+      groupBy: ["zone"],
+      filters: [],
+      orderBy: [],
+      limit: 50,
+      explanation: "Average temperature by zone",
+    };
+
+    const fetchMock = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(mockPlan) }] } }],
+      }),
+    });
+    global.fetch = fetchMock;
+
+    const history = [
+      { role: "assistant", content: "Previous summary" },
+      { role: "user", content: "What is average temperature_c by zone?" },
+    ];
+
+    const plan = await interpretQuestion("What is average temperature_c by zone?", telemetryColumns, history);
+    expect(plan).toEqual(mockPlan);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent");
+    expect(init.headers["x-goog-api-key"]).toBe("AQ.test-key-value");
+
+    const parsedBody = JSON.parse(init.body);
+    expect(parsedBody.generationConfig.responseMimeType).toBe("application/json");
+    // Leading assistant message trimmed and trailing duplicate question removed
+    expect(parsedBody.contents).toEqual([
+      { role: "user", parts: [{ text: "What is average temperature_c by zone?" }] },
+    ]);
   });
 });
