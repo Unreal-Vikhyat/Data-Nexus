@@ -60,7 +60,7 @@ router.post(
   "/workspaces/:workspaceId/billing/orders",
   validate(billingWorkspaceParamsSchema, "params"),
   validate(createOrderSchema),
-  authorizeWorkspace("member"),
+  authorizeWorkspace("owner"),
   asyncHandler(controller.createOrder),
 );
 
