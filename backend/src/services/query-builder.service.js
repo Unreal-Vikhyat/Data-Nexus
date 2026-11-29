@@ -4,11 +4,15 @@
  * Safe, parameterized SQL query builder for dynamic dataset analytics.
  * Never interpolates user input into SQL — uses parameterized values
  * and whitelist-validated identifiers only.
+ *
+ * Supports: SELECT, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET.
+ * Aggregations: COUNT, COUNT_DISTINCT (COUNT(DISTINCT ...)), SUM, AVG, MIN, MAX.
+ * Filters: eq, neq, gt, gte, lt, lte, in, not_in, like, between, is_null, is_not_null.
  */
 
 import { logger } from "../config/logger.js";
 
-// ─── Identifier safety ──────────────────────────
+// ─── Identifier & Schema Validation ──────────────
 
 /** Allowed identifier pattern: letters, digits, underscores. Must start with letter/underscore. */
 const SAFE_IDENTIFIER = /^[a-z_][a-z0-9_]{0,127}$/i;
@@ -29,7 +33,7 @@ export function safeIdentifier(name) {
 
 /**
  * Validate a column name against the actual dataset schema.
- * Returns the safe-quoted identifier if valid.
+ * Returns the column metadata object if valid.
  */
 export function validateColumn(columnName, schemaColumns) {
   const col = schemaColumns.find((c) => c.column_name === columnName);
@@ -42,9 +46,26 @@ export function validateColumn(columnName, schemaColumns) {
   return col;
 }
 
-// ─── Allowed aggregations ────────────────────────
+// ─── Allowed Aggregations & Filter Operators ─────
 
-const ALLOWED_AGGREGATIONS = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX"]);
+export const ALLOWED_AGGREGATIONS = new Set([
+  "COUNT",
+  "COUNT_DISTINCT",
+  "SUM",
+  "AVG",
+  "MIN",
+  "MAX",
+]);
+
+/**
+ * Normalize aggregation names (e.g. "COUNT(DISTINCT)", "COUNT DISTINCT", "count_distinct")
+ * into canonical form.
+ */
+export function normalizeAggregation(agg) {
+  if (typeof agg !== "string") return agg;
+  const cleaned = agg.trim().toUpperCase().replace(/[\s()]+/g, "_").replace(/_+$/, "");
+  return cleaned;
+}
 
 function validateAggregation(agg) {
   if (!ALLOWED_AGGREGATIONS.has(agg)) {
@@ -55,9 +76,35 @@ function validateAggregation(agg) {
   }
 }
 
-// ─── Filter operators to SQL ─────────────────────
+/**
+ * Validate a column + aggregation pair and return the safe SQL expression.
+ * COUNT and COUNT_DISTINCT are valid for any column data type.
+ */
+function buildAggExpression(columnName, aggregation, schemaColumns) {
+  const col = validateColumn(columnName, schemaColumns);
+  validateAggregation(aggregation);
 
-const FILTER_OPS = {
+  if (aggregation !== "COUNT" && aggregation !== "COUNT_DISTINCT" && !col.is_aggregatable) {
+    throw Object.assign(
+      new Error(`Column "${columnName}" is not aggregatable for ${aggregation}`),
+      { status: 400, code: "COLUMN_NOT_AGGREGATABLE" },
+    );
+  }
+
+  const quotedCol = safeIdentifier(columnName);
+  const expr = aggregation === "COUNT_DISTINCT"
+    ? `COUNT(DISTINCT ${quotedCol})`
+    : `${aggregation}(${quotedCol})`;
+
+  return {
+    col,
+    quotedCol,
+    expr,
+    defaultAlias: `${aggregation.toLowerCase()}_${columnName}`,
+  };
+}
+
+export const FILTER_OPS = {
   eq:          (col, paramIdx) => ({ sql: `${col} = $${paramIdx}`, count: 1 }),
   neq:         (col, paramIdx) => ({ sql: `${col} != $${paramIdx}`, count: 1 }),
   gt:          (col, paramIdx) => ({ sql: `${col} > $${paramIdx}`, count: 1 }),
@@ -67,6 +114,10 @@ const FILTER_OPS = {
   like:        (col, paramIdx) => ({ sql: `${col} ILIKE $${paramIdx}`, count: 1 }),
   is_null:     (col) =>          ({ sql: `${col} IS NULL`, count: 0 }),
   is_not_null: (col) =>          ({ sql: `${col} IS NOT NULL`, count: 0 }),
+  between:     (col, paramIdx) => ({
+    sql: `${col} BETWEEN $${paramIdx} AND $${paramIdx + 1}`,
+    count: 2,
+  }),
   in:          (col, paramIdx, values) => {
     const placeholders = values.map((_, i) => `$${paramIdx + i}`).join(", ");
     return { sql: `${col} IN (${placeholders})`, count: values.length };
@@ -77,7 +128,63 @@ const FILTER_OPS = {
   },
 };
 
-// ─── Build WHERE clause from filters ─────────────
+// ─── Shared Condition Builder (WHERE & HAVING) ───
+
+function applyCondition(targetExpr, operator, value, paramIdx) {
+  const opBuilder = FILTER_OPS[operator];
+  if (!opBuilder) {
+    throw Object.assign(
+      new Error(`Unknown filter operator: ${operator}`),
+      { status: 400, code: "INVALID_FILTER_OPERATOR" },
+    );
+  }
+
+  if (operator === "is_null" || operator === "is_not_null") {
+    const result = opBuilder(targetExpr);
+    return { sql: result.sql, params: [], nextParamIdx: paramIdx };
+  }
+
+  if (operator === "in" || operator === "not_in") {
+    const values = Array.isArray(value) ? value : [value];
+    if (values.length === 0 || value === undefined || value === null) {
+      throw Object.assign(
+        new Error(`Operator "${operator}" requires a non-empty array of values`),
+        { status: 400, code: "INVALID_FILTER_VALUE" },
+      );
+    }
+    const result = opBuilder(targetExpr, paramIdx, values);
+    return { sql: result.sql, params: values, nextParamIdx: paramIdx + result.count };
+  }
+
+  if (operator === "between") {
+    if (
+      !Array.isArray(value) ||
+      value.length !== 2 ||
+      value[0] === undefined ||
+      value[0] === null ||
+      value[1] === undefined ||
+      value[1] === null
+    ) {
+      throw Object.assign(
+        new Error(`Operator "between" requires an array of exactly two [min, max] values`),
+        { status: 400, code: "INVALID_FILTER_VALUE" },
+      );
+    }
+    const result = opBuilder(targetExpr, paramIdx);
+    return { sql: result.sql, params: [value[0], value[1]], nextParamIdx: paramIdx + result.count };
+  }
+
+  if (value === undefined || value === null) {
+    throw Object.assign(
+      new Error(`Operator "${operator}" requires a filter value`),
+      { status: 400, code: "INVALID_FILTER_VALUE" },
+    );
+  }
+
+  const result = opBuilder(targetExpr, paramIdx);
+  const boundValue = operator === "like" ? `%${value}%` : value;
+  return { sql: result.sql, params: [boundValue], nextParamIdx: paramIdx + result.count };
+}
 
 function buildWhereClause(filters, schemaColumns, startParamIdx) {
   const conditions = [];
@@ -87,33 +194,37 @@ function buildWhereClause(filters, schemaColumns, startParamIdx) {
   for (const filter of filters) {
     validateColumn(filter.column, schemaColumns);
     const quotedCol = safeIdentifier(filter.column);
-    const opBuilder = FILTER_OPS[filter.operator];
-
-    if (!opBuilder) {
-      throw Object.assign(
-        new Error(`Unknown filter operator: ${filter.operator}`),
-        { status: 400, code: "INVALID_FILTER_OPERATOR" },
-      );
-    }
-
-    if (filter.operator === "in" || filter.operator === "not_in") {
-      const values = Array.isArray(filter.value) ? filter.value : [filter.value];
-      const result = opBuilder(quotedCol, paramIdx, values);
-      conditions.push(result.sql);
-      params.push(...values);
-      paramIdx += result.count;
-    } else if (filter.operator === "is_null" || filter.operator === "is_not_null") {
-      const result = opBuilder(quotedCol);
-      conditions.push(result.sql);
-    } else {
-      const result = opBuilder(quotedCol, paramIdx);
-      conditions.push(result.sql);
-      params.push(filter.operator === "like" ? `%${filter.value}%` : filter.value);
-      paramIdx += result.count;
-    }
+    const applied = applyCondition(quotedCol, filter.operator, filter.value, paramIdx);
+    conditions.push(applied.sql);
+    params.push(...applied.params);
+    paramIdx = applied.nextParamIdx;
   }
 
-  return { clause: conditions.length ? `WHERE ${conditions.join(" AND ")}` : "", params, nextParamIdx: paramIdx };
+  return {
+    clause: conditions.length ? `WHERE ${conditions.join(" AND ")}` : "",
+    params,
+    nextParamIdx: paramIdx,
+  };
+}
+
+function buildHavingClause(havingFilters, schemaColumns, startParamIdx) {
+  const conditions = [];
+  const params = [];
+  let paramIdx = startParamIdx;
+
+  for (const h of havingFilters) {
+    const { expr } = buildAggExpression(h.column, h.aggregation, schemaColumns);
+    const applied = applyCondition(expr, h.operator, h.value, paramIdx);
+    conditions.push(applied.sql);
+    params.push(...applied.params);
+    paramIdx = applied.nextParamIdx;
+  }
+
+  return {
+    clause: conditions.length ? `HAVING ${conditions.join(" AND ")}` : "",
+    params,
+    nextParamIdx: paramIdx,
+  };
 }
 
 // ─── Generic analytics query builder ─────────────
@@ -128,51 +239,68 @@ function buildWhereClause(filters, schemaColumns, startParamIdx) {
  */
 export function buildAnalyticsQuery(tableName, query, schemaColumns) {
   const safeTable = safeIdentifier(tableName);
+  const filters = query.filters || [];
+  const groupBy = query.groupBy || [];
+  const havingFilters = query.having || [];
+  const orderBy = query.orderBy || [];
+  const limit = query.limit ?? 500;
+  const offset = query.offset ?? 0;
+
   let paramIdx = 1;
+
+  // Validate HAVING compatibility with non-aggregated selections
+  if (havingFilters.length > 0 && groupBy.length === 0 && query.select.some((s) => !s.aggregation)) {
+    throw Object.assign(
+      new Error("HAVING clause requires groupBy columns when non-aggregated columns are selected"),
+      { status: 400, code: "HAVING_REQUIRES_GROUP_BY" },
+    );
+  }
 
   // SELECT clause
   const selectParts = [];
   for (const sel of query.select) {
-    const col = validateColumn(sel.column, schemaColumns);
-    const quotedCol = safeIdentifier(sel.column);
-
     if (sel.aggregation) {
-      validateAggregation(sel.aggregation);
-      if (sel.aggregation !== "COUNT" && !col.is_aggregatable) {
-        throw Object.assign(
-          new Error(`Column "${sel.column}" is not aggregatable`),
-          { status: 400, code: "COLUMN_NOT_AGGREGATABLE" },
-        );
-      }
-      const alias = sel.alias ? safeIdentifier(sel.alias) : safeIdentifier(`${sel.aggregation.toLowerCase()}_${sel.column}`);
-      selectParts.push(`${sel.aggregation}(${quotedCol}) AS ${alias}`);
+      const { expr, defaultAlias } = buildAggExpression(sel.column, sel.aggregation, schemaColumns);
+      const alias = sel.alias ? safeIdentifier(sel.alias) : safeIdentifier(defaultAlias);
+      selectParts.push(`${expr} AS ${alias}`);
     } else {
+      validateColumn(sel.column, schemaColumns);
+      const quotedCol = safeIdentifier(sel.column);
       const alias = sel.alias ? safeIdentifier(sel.alias) : quotedCol;
       selectParts.push(sel.alias ? `${quotedCol} AS ${alias}` : quotedCol);
     }
   }
 
   // WHERE clause
-  const where = buildWhereClause(query.filters, schemaColumns, paramIdx);
+  const where = buildWhereClause(filters, schemaColumns, paramIdx);
   paramIdx = where.nextParamIdx;
   const allParams = [...where.params];
 
   // GROUP BY clause
   let groupByClause = "";
-  if (query.groupBy.length > 0) {
-    const groupCols = query.groupBy.map((col) => {
+  if (groupBy.length > 0) {
+    const groupCols = groupBy.map((col) => {
       validateColumn(col, schemaColumns);
       return safeIdentifier(col);
     });
     groupByClause = `GROUP BY ${groupCols.join(", ")}`;
   }
 
+  // HAVING clause (post-aggregation filtering)
+  const having = buildHavingClause(havingFilters, schemaColumns, paramIdx);
+  paramIdx = having.nextParamIdx;
+  allParams.push(...having.params);
+
   // ORDER BY clause
   let orderByClause = "";
-  if (query.orderBy.length > 0) {
-    const orderParts = query.orderBy.map((o) => {
-      // Allow ordering by alias or column
-      const isAlias = query.select.some((s) => s.alias === o.column);
+  if (orderBy.length > 0) {
+    const orderParts = orderBy.map((o) => {
+      // Allow ordering by explicit alias, implicit aggregation alias, or valid schema column
+      const isAlias = query.select.some(
+        (s) =>
+          s.alias === o.column ||
+          (s.aggregation && `${s.aggregation.toLowerCase()}_${s.column}` === o.column),
+      );
       if (!isAlias) {
         validateColumn(o.column, schemaColumns);
       }
@@ -184,10 +312,10 @@ export function buildAnalyticsQuery(tableName, query, schemaColumns) {
 
   // LIMIT/OFFSET
   const limitClause = `LIMIT $${paramIdx}`;
-  allParams.push(query.limit);
+  allParams.push(limit);
   paramIdx += 1;
   const offsetClause = `OFFSET $${paramIdx}`;
-  allParams.push(query.offset);
+  allParams.push(offset);
   paramIdx += 1;
 
   const sql = [
@@ -195,21 +323,32 @@ export function buildAnalyticsQuery(tableName, query, schemaColumns) {
     `FROM ${safeTable}`,
     where.clause,
     groupByClause,
+    having.clause,
     orderByClause,
     limitClause,
     offsetClause,
   ].filter(Boolean).join("\n");
 
-  // Count query for pagination
-  const countSql = [
-    `SELECT COUNT(*) AS total`,
-    groupByClause ? `FROM (SELECT 1 FROM ${safeTable} ${where.clause} ${groupByClause}) AS sub` : `FROM ${safeTable}`,
-    groupByClause ? "" : where.clause,
-  ].filter(Boolean).join("\n");
+  // Count query for pagination (respects both WHERE and GROUP BY + HAVING)
+  const hasGroupOrHaving = Boolean(groupByClause || having.clause);
+  const countSql = hasGroupOrHaving
+    ? [
+      `SELECT COUNT(*) AS total`,
+      `FROM (${["SELECT 1", `FROM ${safeTable}`, where.clause, groupByClause, having.clause].filter(Boolean).join(" ")}) AS sub`,
+    ].join("\n")
+    : [
+      `SELECT COUNT(*) AS total`,
+      `FROM ${safeTable}`,
+      where.clause,
+    ].filter(Boolean).join("\n");
+
+  const countParams = having.params.length > 0
+    ? [...where.params, ...having.params]
+    : where.params;
 
   logger.debug({ sql, paramCount: allParams.length }, "Built analytics query");
 
-  return { sql, params: allParams, countSql, countParams: where.params };
+  return { sql, params: allParams, countSql, countParams };
 }
 
 // ─── KPI query builder ──────────────────────────
@@ -219,26 +358,15 @@ export function buildAnalyticsQuery(tableName, query, schemaColumns) {
  */
 export function buildKpiQuery(tableName, query, schemaColumns) {
   const safeTable = safeIdentifier(tableName);
-  let paramIdx = 1;
+  const filters = query.filters || [];
 
   const selectParts = query.metrics.map((m) => {
-    const col = validateColumn(m.column, schemaColumns);
-    validateAggregation(m.aggregation);
-    if (m.aggregation !== "COUNT" && !col.is_aggregatable) {
-      throw Object.assign(
-        new Error(`Column "${m.column}" is not aggregatable for ${m.aggregation}`),
-        { status: 400, code: "COLUMN_NOT_AGGREGATABLE" },
-      );
-    }
-    const quotedCol = safeIdentifier(m.column);
-    const alias = m.alias
-      ? safeIdentifier(m.alias)
-      : safeIdentifier(`${m.aggregation.toLowerCase()}_${m.column}`);
-    return `${m.aggregation}(${quotedCol}) AS ${alias}`;
+    const { expr, defaultAlias } = buildAggExpression(m.column, m.aggregation, schemaColumns);
+    const alias = m.alias ? safeIdentifier(m.alias) : safeIdentifier(defaultAlias);
+    return `${expr} AS ${alias}`;
   });
 
-  const where = buildWhereClause(query.filters, schemaColumns, paramIdx);
-  paramIdx = where.nextParamIdx;
+  const where = buildWhereClause(filters, schemaColumns, 1);
 
   const sql = [
     `SELECT ${selectParts.join(", ")}`,
@@ -256,37 +384,35 @@ export function buildKpiQuery(tableName, query, schemaColumns) {
  */
 export function buildChartQuery(tableName, query, schemaColumns) {
   const safeTable = safeIdentifier(tableName);
+  const filters = query.filters || [];
+  const orderBy = query.orderBy || [];
+  const limit = query.limit ?? 50;
+
   let paramIdx = 1;
 
   validateColumn(query.categoryColumn, schemaColumns);
   const categoryCol = safeIdentifier(query.categoryColumn);
 
   const valueParts = query.valueColumns.map((v) => {
-    const col = validateColumn(v.column, schemaColumns);
-    validateAggregation(v.aggregation);
-    if (v.aggregation !== "COUNT" && !col.is_aggregatable) {
-      throw Object.assign(
-        new Error(`Column "${v.column}" is not aggregatable for ${v.aggregation}`),
-        { status: 400, code: "COLUMN_NOT_AGGREGATABLE" },
-      );
-    }
-    const quotedCol = safeIdentifier(v.column);
-    const alias = v.alias
-      ? safeIdentifier(v.alias)
-      : safeIdentifier(`${v.aggregation.toLowerCase()}_${v.column}`);
-    return `${v.aggregation}(${quotedCol}) AS ${alias}`;
+    const { expr, defaultAlias } = buildAggExpression(v.column, v.aggregation, schemaColumns);
+    const alias = v.alias ? safeIdentifier(v.alias) : safeIdentifier(defaultAlias);
+    return `${expr} AS ${alias}`;
   });
 
-  const where = buildWhereClause(query.filters, schemaColumns, paramIdx);
+  const where = buildWhereClause(filters, schemaColumns, paramIdx);
   paramIdx = where.nextParamIdx;
   const allParams = [...where.params];
 
   // ORDER BY
   let orderByClause = "";
-  if (query.orderBy.length > 0) {
-    const orderParts = query.orderBy.map((o) => {
-      // Allow ordering by value aliases or the category column
-      const isValueAlias = query.valueColumns.some((v) => v.alias === o.column);
+  if (orderBy.length > 0) {
+    const orderParts = orderBy.map((o) => {
+      // Allow ordering by explicit alias, implicit aggregation alias, or the category column
+      const isValueAlias = query.valueColumns.some(
+        (v) =>
+          v.alias === o.column ||
+          `${v.aggregation.toLowerCase()}_${v.column}` === o.column,
+      );
       if (!isValueAlias && o.column !== query.categoryColumn) {
         validateColumn(o.column, schemaColumns);
       }
@@ -297,7 +423,7 @@ export function buildChartQuery(tableName, query, schemaColumns) {
 
   // LIMIT
   const limitClause = `LIMIT $${paramIdx}`;
-  allParams.push(query.limit);
+  allParams.push(limit);
 
   const sql = [
     `SELECT ${categoryCol}, ${valueParts.join(", ")}`,
@@ -352,13 +478,17 @@ export function buildSummaryQuery(tableName, schemaColumns) {
  * @param {string} tableName
  * @param {object} plan - Structured query plan from LLM
  * @param {Array} schemaColumns
- * @returns {{ sql: string, params: Array }}
+ * @returns {{ sql: string, params: Array, countSql: string, countParams: Array }}
  */
 export function buildQueryFromPlan(tableName, plan, schemaColumns) {
   // Normalize the plan into our analytics query format
   const query = {
     select: [],
     filters: plan.filters || [],
+    having: (plan.having || []).map((h) => ({
+      ...h,
+      aggregation: normalizeAggregation(h.aggregation || h.function),
+    })),
     groupBy: plan.groupBy || [],
     orderBy: plan.orderBy || [],
     limit: Math.min(plan.limit || 500, 10000),
@@ -370,7 +500,7 @@ export function buildQueryFromPlan(tableName, plan, schemaColumns) {
     for (const agg of plan.aggregations) {
       query.select.push({
         column: agg.column,
-        aggregation: agg.function?.toUpperCase(),
+        aggregation: normalizeAggregation(agg.function),
         alias: agg.alias,
       });
     }
@@ -401,4 +531,3 @@ export function buildQueryFromPlan(tableName, plan, schemaColumns) {
 
   return buildAnalyticsQuery(tableName, query, schemaColumns);
 }
-

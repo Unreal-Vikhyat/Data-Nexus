@@ -49,13 +49,14 @@ Generic analytics query with aggregations, filters, grouping, sorting, and pagin
 |-------|------|----------|-------------|
 | `select` | array | ✅ | 1–20 column selections with optional aggregation and alias |
 | `select[].column` | string | ✅ | Column name from the dataset |
-| `select[].aggregation` | enum | ❌ | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` |
+| `select[].aggregation` | enum | ❌ | `COUNT`, `COUNT_DISTINCT`, `SUM`, `AVG`, `MIN`, `MAX` |
 | `select[].alias` | string | ❌ | Output alias for the column |
 | `filters` | array | ❌ | Up to 20 filter clauses (default: `[]`) |
 | `filters[].column` | string | ✅ | Column name to filter on |
-| `filters[].operator` | enum | ✅ | `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `like`, `is_null`, `is_not_null` |
-| `filters[].value` | any | depends | Required for all operators except `is_null`/`is_not_null`. Array for `in`/`not_in`. |
+| `filters[].operator` | enum | ✅ | `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `like`, `between`, `is_null`, `is_not_null` |
+| `filters[].value` | any | depends | Required for all operators except `is_null`/`is_not_null`. Array (`min 1`) for `in`/`not_in`; 2-element `[min, max]` array for `between`. |
 | `groupBy` | array | ❌ | Column names to group by (max 10) |
+| `having` | array | ❌ | Post-aggregation filter clauses `{ column, aggregation, operator, value }` (max 10) |
 | `orderBy` | array | ❌ | Sort clauses (max 5) |
 | `limit` | integer | ❌ | 1–10000 (default: 500) |
 | `offset` | integer | ❌ | 0+ (default: 0) |
@@ -100,7 +101,7 @@ Dynamic KPI metrics — aggregate values with optional filtering.
 |-------|------|----------|-------------|
 | `metrics` | array | ✅ | 1–10 metric definitions |
 | `metrics[].column` | string | ✅ | Column to aggregate |
-| `metrics[].aggregation` | enum | ✅ | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` |
+| `metrics[].aggregation` | enum | ✅ | `COUNT`, `COUNT_DISTINCT`, `SUM`, `AVG`, `MIN`, `MAX` |
 | `metrics[].alias` | string | ❌ | Display label |
 | `filters` | array | ❌ | Same as analytics query filters |
 
@@ -344,6 +345,8 @@ Delete a conversation session. Requires `editor` role or above.
 | `INVALID_AGGREGATION` | 400 | Unsupported aggregation function |
 | `COLUMN_NOT_AGGREGATABLE` | 400 | Column data type does not support the requested aggregation |
 | `INVALID_FILTER_OPERATOR` | 400 | Unknown filter operator |
+| `INVALID_FILTER_VALUE` | 400 | Filter value missing or invalid for operator (e.g. `between`, `in`) |
+| `HAVING_REQUIRES_GROUP_BY` | 400 | HAVING clause requires `groupBy` when non-aggregated columns are selected |
 | `INVALID_QUERY_PLAN` | 400 | AI-generated query plan failed schema validation |
 | `EMPTY_QUERY_PLAN` | 400 | Query plan has no fields or aggregations |
 | `UNAUTHENTICATED` | 401 | No valid session cookie |
